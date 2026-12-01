@@ -66,9 +66,9 @@ One Postgres instance holds three groups of tables:
   The fake business records are seeded.
 - A pgvector table holding embeddings of the help documents for RAG.
 
-Redis holds the arq job queue, each job's status and result, and a cache of tool
-results (for example a repeated SQL lookup). It also holds the global daily run counter,
-which expires at the next UTC day.
+Redis holds the arq job queue, a cache of tool results (for example a repeated SQL
+lookup), and one lock per conversation thread. It also holds the global daily run counter,
+which expires at the next UTC day. Run status lives in Postgres, so losing Redis loses no run.
 
 Two data services total: Postgres and Redis.
 
@@ -108,7 +108,7 @@ It is a thin client over a strong backend, honest about that. No design-system p
 - Automated tests: unit tests for the nodes with the model faked through dependency
   injection, an end-to-end test of the run then poll then approve flow, and a small
   evaluation set checking the extract and route nodes against labeled examples.
-- CI on GitHub Actions: lint, run tests, build the Docker image on every push.
+- CI on GitHub Actions: lint, run tests, build the Docker images on every push.
 - Docker Compose for local run of the whole stack.
 - AWS deployment, staged: first the same Docker Compose on one small EC2 box to prove it
   deploys, then the credible version with the API and worker containers on ECS Fargate,
@@ -137,7 +137,9 @@ It is a thin client over a strong backend, honest about that. No design-system p
 - RAG with pgvector: help-document retrieval for policy questions.
 - LLM structured input and output: the extract and route nodes.
 - OpenRouter: the model provider, chosen by config.
-- Docker: images for the API and worker, Docker Compose for the local stack.
+- Docker: images for the server, worker and nginx frontend, Docker Compose for the local stack.
+- dbmate: plain SQL migrations in `db/migrations`, run before the server and worker start.
+- Terraform: the EC2 host in `infra/`.
 - AWS: ECS Fargate, RDS, ElastiCache, staged after an EC2 step.
 - React and TypeScript: the support console.
 

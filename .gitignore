@@ -13,3 +13,8 @@ evidence/support-gap-bridge/evaluation-*.json
 evidence/support-gap-bridge/*.pid
 .evaluation-allowance.json
 .support-evaluation-state/
+.terraform/
+*.tfstate
+*.tfstate.backup
+test-results/
+playwright-report/

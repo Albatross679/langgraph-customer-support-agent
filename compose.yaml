@@ -1,0 +1,102 @@
+# Local runs only. Production runs the same images from infra/release/compose.yaml.
+x-database-url: &database_url postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-support_copilot}
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-support_copilot}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Runs once, as the superuser, when the data volume is empty.
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+
+  redis:
+    image: redis:7.4-alpine
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - redis_data:/data
+
+  # Applies db/migrations, then exits. db/schema.sql is rewritten only on purpose, see README.
+  migrate:
+    image: ghcr.io/amacneil/dbmate:2.38.2
+    command: ["--no-dump-schema", "--wait", "up"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-support_copilot}?sslmode=disable
+    volumes:
+      - ./db:/db:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Synthetic store data. It inserts nothing when the business tables already have rows.
+  seed:
+    image: pgvector/pgvector:pg16
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/seeds/dev_store.sql"]
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      PGDATABASE: ${POSTGRES_DB:-support_copilot}
+    volumes:
+      - ./db/seeds:/seeds:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  server:
+    build: ./server
+    environment:
+      DATABASE_URL: *database_url
+      REDIS_URL: redis://redis:6379/0
+      DAILY_RUN_LIMIT: ${DAILY_RUN_LIMIT:-50}
+      ROOT_PATH: /api
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=4)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    build: ./worker
+    # OPENROUTER_API_KEY and the optional OPENROUTER_* settings come from worker/.env.
+    env_file:
+      - path: ./worker/.env
+        required: false
+    environment:
+      DATABASE_URL: *database_url
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "${APP_PORT:-8000}:8080"
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:

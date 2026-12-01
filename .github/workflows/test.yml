@@ -1,0 +1,142 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to test
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+  TEST_REDIS_URL: redis://127.0.0.1:6379/0
+
+jobs:
+  python:
+    name: ${{ matrix.process }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        process: [server, worker, evaluation, e2e]
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: ${{ matrix.process }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.10.1"
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      # REDIS_URL only lets the worker's settings import. Infrastructure tests use TEST_REDIS_URL.
+      - run: uv run pytest -m "not eval"
+        env:
+          REDIS_URL: redis://127.0.0.1:6379/0
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  infra:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: hashicorp/setup-terraform@v3
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.10.1"
+      - run: terraform fmt -check -recursive infra
+      - run: terraform init -backend=false -input=false && terraform validate
+        working-directory: infra/envs/prod
+      - run: shellcheck infra/release/*.sh
+      - run: uvx pytest infra/release
+
+  compose-e2e:
+    runs-on: ubuntu-latest
+    env:
+      E2E_PROJECT: support-e2e
+      E2E_STACK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.10.1"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Start every process with the stand-in model
+        run: |
+          docker compose -p "$E2E_PROJECT" -f compose.yaml -f e2e/compose.e2e.yaml up -d --build
+          for _ in $(seq 1 90); do
+            curl -fsS http://127.0.0.1:18080/api/ready && break
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18080/api/ready
+      - name: API, worker and database tests
+        working-directory: e2e
+        run: uv sync --frozen && uv run pytest
+      - name: Browser tests
+        working-directory: e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm test
+      - name: Logs
+        if: failure()
+        run: docker compose -p "$E2E_PROJECT" -f compose.yaml -f e2e/compose.e2e.yaml logs --no-color
+      - name: Remove the stack
+        if: always()
+        run: docker compose -p "$E2E_PROJECT" -f compose.yaml -f e2e/compose.e2e.yaml down -v
+
+  images:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        context: [server, worker, frontend, evaluation, e2e/fixture_provider]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - run: docker build ${{ matrix.context }}

@@ -1,1 +1,0 @@
-"""Portfolio Support Copilot backend."""

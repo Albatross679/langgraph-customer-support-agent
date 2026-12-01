@@ -1,0 +1,41 @@
+[project]
+name = "support-copilot-server"
+version = "0.3.0"
+description = "FastAPI process of the physical-media support copilot"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "arq==0.26.3",
+  "fastapi==0.165.0",
+  "psycopg[binary,pool]==3.2.6",
+  "pydantic==2.11.3",
+  "python-dotenv==1.1.0",
+  "uvicorn[standard]==0.55.0",
+]
+
+[dependency-groups]
+dev = [
+  "httpx2==2.17.0",
+  "pytest==8.3.5",
+  "pytest-asyncio==0.26.0",
+  "ruff==0.11.5",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "ASYNC"]
+ignore = ["B008", "E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["customers", "health", "limits", "orders", "products", "runs", "tests"]

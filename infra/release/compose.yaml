@@ -1,0 +1,82 @@
+# Production on the EC2 host. Every app container runs an immutable image digest from release.env:
+#   docker compose --env-file release.env -f compose.yaml ...
+# The host's .env holds the worker's OpenRouter settings and never leaves the host.
+x-database-url: &database_url postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-support_copilot}
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-support_copilot}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - redis_data:/data
+
+  migrate:
+    image: ghcr.io/amacneil/dbmate:2.38.2
+    command: ["--no-dump-schema", "--wait", "up"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-support_copilot}?sslmode=disable
+    volumes:
+      - ./db:/db:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  server:
+    image: ${SERVER_IMAGE:?SERVER_IMAGE must be an immutable digest}
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: *database_url
+      REDIS_URL: redis://redis:6379/0
+      ROOT_PATH: /api
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    image: ${WORKER_IMAGE:?WORKER_IMAGE must be an immutable digest}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: *database_url
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    image: ${FRONTEND_IMAGE:?FRONTEND_IMAGE must be an immutable digest}
+    restart: unless-stopped
+    ports:
+      - "8000:8080"
+    depends_on:
+      - server
+
+volumes:
+  postgres_data:
+  redis_data:
