@@ -1,0 +1,39 @@
+[project]
+name = "support-copilot-evaluation"
+version = "0.3.0"
+description = "Budget-limited proxy and 50-conversation evaluation of the support copilot"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi==0.165.0",
+  "httpx==0.28.1",
+  "uvicorn==0.55.0",
+]
+
+[dependency-groups]
+dev = [
+  "psycopg[binary]==3.2.6",
+  "pytest==8.3.5",
+  "pytest-asyncio==0.26.0",
+  "redis==5.2.1",
+  "ruff==0.11.5",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "ASYNC"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["evaluate_conversations", "proxy", "rubric"]

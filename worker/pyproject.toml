@@ -1,0 +1,46 @@
+[project]
+name = "support-copilot-worker"
+version = "0.3.0"
+description = "ARQ worker that runs the support copilot's LangGraph graph"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "arq==0.26.3",
+  "httpx==0.28.1",
+  "langchain-openrouter==0.3.0",
+  "langgraph==1.2.24",
+  "langgraph-checkpoint-postgres==3.2.1",
+  "psycopg[binary,pool]==3.2.6",
+  "pydantic==2.11.3",
+  "python-dotenv==1.1.0",
+  "sqlglot==30.17.0",
+]
+
+[dependency-groups]
+dev = [
+  "pytest==8.3.5",
+  "pytest-asyncio==0.26.0",
+  "ruff==0.11.5",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "eval: calls the configured OpenRouter model and is skipped without OPENROUTER_API_KEY",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "ASYNC"]
+ignore = ["B008", "E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["help", "main", "refunds", "runs", "store_query", "tests", "utils"]

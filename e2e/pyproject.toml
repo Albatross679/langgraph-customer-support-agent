@@ -1,0 +1,35 @@
+[project]
+name = "support-copilot-e2e"
+version = "0.3.0"
+description = "End-to-end tests across the server, worker, frontend and database processes"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "httpx==0.28.1",
+  "psycopg[binary]==3.2.6",
+  "pydantic==2.11.3",
+  "pytest==8.3.5",
+  "pytest-asyncio==0.26.0",
+  "redis==5.2.1",
+  "ruff==0.11.5",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["stack: needs the Compose stack from e2e/compose.e2e.yaml"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["node_modules"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "ASYNC"]
+ignore = ["E501"]

@@ -7,6 +7,11 @@ on:
         description: Full merged main commit SHA to build and promote
         required: true
         type: string
+      first_release:
+        description: Only for an empty host that has never run a release
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,11 +22,13 @@ concurrency:
   group: production-ec2
   cancel-in-progress: false
 
+env:
+  AWS_REGION: us-east-2
+  IMAGE_PREFIX: ghcr.io/albatross679/langgraph-customer-support-agent
+
 jobs:
-  gates:
+  checks:
     runs-on: ubuntu-latest
-    outputs:
-      image: ${{ steps.image.outputs.image }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,40 +38,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api repos/${{ github.repository }}/environments/production > /tmp/environment.json
-          python -c 'import json; d=json.load(open("/tmp/environment.json")); assert any(r["type"] == "required_reviewers" and r.get("reviewers") for r in d["protection_rules"]), "Production required reviewers are missing"; assert (d.get("deployment_branch_policy") or {}).get("custom_branch_policies"), "Explicit main-only deployment policy is missing"'
+          python3 -c 'import json; d=json.load(open("/tmp/environment.json")); assert any(r["type"] == "required_reviewers" and r.get("reviewers") for r in d["protection_rules"]), "Production required reviewers are missing"; assert (d.get("deployment_branch_policy") or {}).get("custom_branch_policies"), "Explicit main-only deployment policy is missing"'
           gh api repos/${{ github.repository }}/environments/production/deployment-branch-policies > /tmp/branches.json
-          python -c 'import json; d=json.load(open("/tmp/branches.json")); assert [(p["name"], p.get("type", "branch")) for p in d["branch_policies"]] == [("main", "branch")], "Production must permit only main"'
+          python3 -c 'import json; d=json.load(open("/tmp/branches.json")); assert [(p["name"], p.get("type", "branch")) for p in d["branch_policies"]] == [("main", "branch")], "Production must permit only main"'
       - name: Require a merged immutable revision
         env:
           REVISION: ${{ inputs.revision }}
         run: |
           [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]]
           git merge-base --is-ancestor "$REVISION" origin/main
-          git checkout --detach "$REVISION"
-      - uses: actions/setup-python@v5
+
+  tests:
+    needs: checks
+    uses: ./.github/workflows/test.yml
+    with:
+      ref: ${{ inputs.revision }}
+
+  images:
+    needs: tests
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        app: [server, worker, frontend]
+    steps:
+      - uses: actions/checkout@v4
         with:
-          python-version: '3.12'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: pip install . --group dev
-      - run: ruff check . && pytest -m 'not integration and not eval'
-      - run: cd web && npm ci && npm test && npm run build
-      - name: Isolated secret-free real-stack regression
-        env:
-          API_PORT: '18082'
-          OPENROUTER_API_KEY: ''
-        run: |
-          docker compose -p support-gap-ci -f docker-compose.yml -f tests/compose.integration.yml up -d --build
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18082/ready; then break; fi
-            sleep 2
-          done
-          curl -fsS http://127.0.0.1:18082/ready
-          RUN_ISOLATED_INTEGRATION=1 pytest tests/test_refund_durability.py tests/test_refund_proposal_binding.py tests/test_legacy_action_projection.py
-      - name: Remove isolated stack
-        if: always()
-        run: docker compose -p support-gap-ci -f docker-compose.yml -f tests/compose.integration.yml down -v
+          ref: ${{ inputs.revision }}
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -74,41 +73,89 @@ jobs:
       - uses: docker/build-push-action@v6
         id: build
         with:
-          context: .
+          context: ${{ matrix.app }}
           push: true
           platforms: linux/amd64
-          tags: ghcr.io/albatross679/langgraph-customer-support-agent:sha-${{ inputs.revision }}
+          tags: ${{ env.IMAGE_PREFIX }}-${{ matrix.app }}:sha-${{ inputs.revision }}
           labels: org.opencontainers.image.revision=${{ inputs.revision }}
-      - id: image
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: echo "image=ghcr.io/albatross679/langgraph-customer-support-agent@$DIGEST" >> "$GITHUB_OUTPUT"
+      - name: Record the digest
+        run: echo "${{ env.IMAGE_PREFIX }}-${{ matrix.app }}@${{ steps.build.outputs.digest }}" > digest.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.app }}
+          path: digest.txt
 
   promote:
-    needs: gates
+    needs: images
     runs-on: ubuntu-latest
-    # Configure required reviewers and main-only deployment in this EXISTING repo environment.
+    # Configure required reviewers and main-only deployment on this repository environment.
     environment: production
+    env:
+      TF_VAR_ssh_cidr: ${{ vars.DEPLOY_SSH_CIDR }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.revision }}
-      - name: Pin existing host and use existing deployment key
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+      - name: Require operator inputs
         env:
           SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
-          KNOWN_HOSTS: ${{ vars.EC2_KNOWN_HOSTS }}
+          AWS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        run: test -n "$SSH_KEY" && test -n "$AWS_KEY" && test -n "$TF_VAR_ssh_cidr"
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - name: Apply infrastructure
+        working-directory: infra/envs/prod
         run: |
-          test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS"
+          terraform init -input=false
+          terraform apply -input=false -auto-approve
+          {
+            echo "HOST_IP=$(terraform output -raw public_ip)"
+            echo "INSTANCE_ID=$(terraform output -raw instance_id)"
+            echo "SECURITY_GROUP=$(terraform output -raw security_group_id)"
+            echo "SETTINGS_PATH=$(terraform output -raw settings_path)"
+          } >> "$GITHUB_ENV"
+      - name: Allow SSH from this runner only
+        run: |
+          runner_cidr="$(curl -4fsS https://checkip.amazonaws.com | tr -d '[:space:]')/32"
+          echo "RUNNER_CIDR=$runner_cidr" >> "$GITHUB_ENV"
+          aws ec2 authorize-security-group-ingress --group-id "$SECURITY_GROUP" \
+            --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$runner_cidr,Description=Deploy runner}]"
+      - name: Trust only the host key the instance console reports
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
           install -d -m 700 ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/ec2
           chmod 600 ~/.ssh/ec2
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-      - name: Promote digest with health validation and rollback
+          infra/release/verified_known_hosts.sh "$AWS_REGION" "$INSTANCE_ID" "$HOST_IP" > ~/.ssh/known_hosts
+      - name: Promote the digests with health checks and rollback
         env:
-          IMAGE: ${{ needs.gates.outputs.image }}
+          FIRST_RELEASE: ${{ inputs.first_release && '1' || '0' }}
         run: |
-          scp -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/ec2 deploy/ec2/promote.sh deploy/ec2/compose.image.yml ubuntu@18.219.217.47:/opt/portfolio-support-copilot/
-          ssh -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/ec2 ubuntu@18.219.217.47 "cd /opt/portfolio-support-copilot && sudo bash promote.sh '$IMAGE'"
-      - name: Remove ephemeral key
+          ssh_host() { ssh -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/ec2 "ubuntu@$HOST_IP" "$@"; }
+          for _ in $(seq 1 30); do ssh_host 'test -x /usr/bin/docker && command -v aws' && break; sleep 10; done
+          ssh_host 'rm -rf ~/incoming && mkdir ~/incoming'
+          scp -o StrictHostKeyChecking=yes -o BatchMode=yes -i ~/.ssh/ec2 -r \
+            infra/release/compose.yaml infra/release/promote.sh infra/release/write_env.sh db \
+            "ubuntu@$HOST_IP:incoming/"
+          ssh_host "sudo rm -rf /opt/portfolio-support-copilot/incoming && sudo mv ~/incoming /opt/portfolio-support-copilot/incoming"
+          ssh_host "sudo bash /opt/portfolio-support-copilot/incoming/write_env.sh '$AWS_REGION' '$SETTINGS_PATH'"
+          ssh_host "sudo PROMOTE_FIRST_RELEASE=$FIRST_RELEASE bash /opt/portfolio-support-copilot/incoming/promote.sh \
+            '$(cat digest-server/digest.txt)' '$(cat digest-worker/digest.txt)' '$(cat digest-frontend/digest.txt)'"
+      - name: Close SSH and remove the key
         if: always()
-        run: rm -f ~/.ssh/ec2
+        run: |
+          rm -f ~/.ssh/ec2
+          if [ -n "${RUNNER_CIDR:-}" ]; then
+            aws ec2 revoke-security-group-ingress --group-id "$SECURITY_GROUP" \
+              --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$RUNNER_CIDR}]"
+          fi

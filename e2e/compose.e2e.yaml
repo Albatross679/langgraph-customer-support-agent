@@ -1,0 +1,26 @@
+# Use after compose.yaml, with a task-owned project name, never the demo project:
+#   docker compose -p support-e2e -f compose.yaml -f e2e/compose.e2e.yaml up -d --build
+# Every port binds to loopback only.
+services:
+  db:
+    ports: ["127.0.0.1:${E2E_POSTGRES_PORT:-15482}:5432"]
+  redis:
+    ports: ["127.0.0.1:${E2E_REDIS_PORT:-16382}:6379"]
+  fixture-provider:
+    build: ./e2e/fixture_provider
+    ports: ["127.0.0.1:${E2E_PROVIDER_PORT:-18083}:8080"]
+  server:
+    environment:
+      DAILY_RUN_LIMIT: 0
+  worker:
+    command: ["arq", "fault_worker.WorkerSettings"]
+    volumes:
+      - ./e2e/fault_worker.py:/app/fault_worker.py:ro
+    environment:
+      OPENROUTER_API_KEY: synthetic-not-a-secret
+      OPENROUTER_BASE_URL: http://fixture-provider:8080
+    depends_on:
+      fixture-provider:
+        condition: service_started
+  frontend:
+    ports: !override ["127.0.0.1:${E2E_APP_PORT:-18080}:8080"]
